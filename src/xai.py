@@ -37,26 +37,27 @@ def infer_architecture(checkpoint: dict, checkpoint_path: Path) -> str:
     if "efficientnet" in stem:
         return "efficientnet_b0"
     raise ValueError(f"Could not infer supported architecture from checkpoint: {checkpoint_path}")
-
-
 def load_model(
     checkpoint_path: Path,
     device: torch.device,
 ) -> tuple[nn.Module, list[str], nn.Module, str]:
     """Load trained ResNet50 or EfficientNet-B0 checkpoint and return (model, classes, target_layer, arch)."""
+    import urllib.request
+
     if not checkpoint_path.exists():
-        import urllib.request
         checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-        url = "https://huggingface.co/vigocandra/lung-cancer-classification-models/resolve/main/resnet50_best_model.pt"
+        url = "https://huggingface.co/vigocandra/Lung-cancer-classification-models/resolve/main/resnet50_best_model.pt"
         urllib.request.urlretrieve(url, checkpoint_path)
+
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
+
     raw_classes = (
-    checkpoint.get("classes")
-    or checkpoint.get("class_names")
-    or checkpoint.get("labels")
-    or ["Benign cases", "Malignant cases", "Normal cases"]
-)
-classes: list[str] = list(raw_classes)
+        checkpoint.get("classes")
+        or checkpoint.get("class_names")
+        or checkpoint.get("labels")
+        or ["Benign cases", "Malignant cases", "Normal cases"]
+    )
+    classes: list[str] = list(raw_classes)
     num_classes = len(classes)
     arch = infer_architecture(checkpoint, checkpoint_path)
 
@@ -66,15 +67,16 @@ classes: list[str] = list(raw_classes)
         target_layer: nn.Module = model.layer4[-1]
     else:
         model = models.efficientnet_b0(weights=None)
-        model.classifier[1] = nn.Linear(model.classifier[1].in_features, num_classes)
+        in_features = model.classifier[1].in_features
+        model.classifier[1] = nn.Linear(in_features, num_classes)
         target_layer = model.features[-1]
 
-    model.load_state_dict(checkpoint["model_state_dict"])
+    state_dict = checkpoint.get("model_state_dict") or checkpoint.get("state_dict") or checkpoint
+    model.load_state_dict(state_dict, strict=False)
     model.to(device)
     model.eval()
+
     return model, classes, target_layer, arch
-
-
 def preprocess_pil_image(pil_img: Image.Image) -> tuple[torch.Tensor, np.ndarray]:
     """Convert an RGB PIL image to (tensor [1, 3, 224, 224], original BGR uint8 array)."""
     rgb_img = pil_img.convert("RGB")
