@@ -50,7 +50,13 @@ def load_model(
         url = "https://huggingface.co/vigocandra/lung-cancer-classification-models/resolve/main/resnet50_best_model.pt"
         urllib.request.urlretrieve(url, checkpoint_path)
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
-    classes: list[str] = list(checkpoint["classes"])
+    raw_classes = (
+    checkpoint.get("classes")
+    or checkpoint.get("class_names")
+    or checkpoint.get("labels")
+    or ["Benign cases", "Malignant cases", "Normal cases"]
+)
+classes: list[str] = list(raw_classes)
     num_classes = len(classes)
     arch = infer_architecture(checkpoint, checkpoint_path)
 
