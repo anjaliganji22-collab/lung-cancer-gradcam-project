@@ -49,7 +49,13 @@ def load_model(ckpt_path: str):
         import urllib.request
         os.makedirs(os.path.dirname(ckpt_path) or ".", exist_ok=True)
         url = "https://huggingface.co/..."
-        urllib.request.urlretrieve(url, ckpt_path)
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req) as r, open(ckpt_path, "wb") as f:
+            while True:
+                chunk = r.read(8192)
+                if not chunk:
+                    break
+                f.write(chunk)
     ckpt = torch.load(ckpt_path, map_location=device)
     ckpt = torch.load(ckpt_path, map_location=device)
     ckpt = torch.load(ckpt_path, map_location=device)
