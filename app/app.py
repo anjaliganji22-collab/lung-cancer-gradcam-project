@@ -45,11 +45,12 @@ def hash_pw(pw: str) -> str:
 @st.cache_resource
 def load_model(ckpt_path: str):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if not ckpt_path.exists():
+    if not os.path.exists(ckpt_path):
         import urllib.request
-        ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-        url = "https://huggingface.co/vigocandra/lung-cancer-classification-models/resolve/main/resnet50_best_model.pt"
+        os.makedirs(os.path.dirname(ckpt_path) or ".", exist_ok=True)
+        url = "https://huggingface.co/..."
         urllib.request.urlretrieve(url, ckpt_path)
+    ckpt = torch.load(ckpt_path, map_location=device)
     ckpt = torch.load(ckpt_path, map_location=device)
     ckpt = torch.load(ckpt_path, map_location=device)
     arch = ckpt.get("arch", "efficientnet_b0" if "efficientnet" in ckpt_path.lower() else "resnet50")
