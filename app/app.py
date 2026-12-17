@@ -450,4 +450,4 @@ with tabs[3]:
             })
         st.dataframe(pd.DataFrame(comp_rows), use_container_width=True)
     else:
-        st.info(f"Detected models in repo: {', '.join(available_mod
+        st.info(f"Detected models in repo: {', '.join(available_models)}")
