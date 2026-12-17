@@ -161,11 +161,6 @@ def render_login_screen() -> None:
         if st.button("ℹ️ Prototype Info", key="prototype_info_btn", use_container_width=True):
             show_prototype_info_dialog()
 
-    st.warning(
-        "⚠️ **Educational Research Prototype Disclaimer:** Lung Cancer Detection Using Grad-CAM is "
-        "for academic and explainable-AI demonstration only. Outputs are not a clinical diagnosis."
-    )
-
     card_cols = st.columns(3)
     for col, portal in zip(card_cols, PORTALS):
         with col:
