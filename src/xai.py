@@ -23,12 +23,11 @@ def infer_architecture(checkpoint: dict, checkpoint_path: Path | None = None) ->
     if "resnet" in arch:
         return "resnet50"
 
-    if checkpoint_path is not None:
-        name = checkpoint_path.name.lower()
-        if "efficientnet" in name:
-            return "efficientnet_b0"
-        if "resnet" in name:
-            return "resnet50"
+    name = checkpoint_path.name.lower() if checkpoint_path is not None else ""
+    if "efficientnet" in name:
+        return "efficientnet_b0"
+    if "resnet" in name:
+        return "resnet50"
 
     state_dict = (
         checkpoint.get("model_state_dict")
@@ -169,13 +168,12 @@ def generate_gradcam(
                 mode="bilinear",
                 align_corners=False,
             )
-            b, c, h, w = upsampled.shape
+            _, c, h, w = upsampled.shape
             flat = upsampled.view(c, -1)
             mins = flat.min(dim=1, keepdim=True)[0]
             maxs = flat.max(dim=1, keepdim=True)[0]
             norm_maps = ((flat - mins) / (maxs - mins + 1e-8)).view(1, c, h, w)
 
-            # Evaluate top activations to keep runtime fast on CPU
             channel_scores = act.mean(dim=(2, 3)).squeeze(0)
             top_k = min(16, c)
             top_indices = torch.topk(channel_scores, k=top_k).indices
