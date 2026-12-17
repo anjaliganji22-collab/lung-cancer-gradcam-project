@@ -44,13 +44,11 @@ def load_model(
     device: torch.device,
 ) -> tuple[nn.Module, list[str], nn.Module, str]:
     """Load trained ResNet50 or EfficientNet-B0 checkpoint and return (model, classes, target_layer, arch)."""
-   if not checkpoint_path.exists():
-        # Demo Mode - model file not on Cloud, use untrained model so app does not crash
-        classes = ["Adenocarcinoma", "Large cell carcinoma", "Normal", "Squamous cell carcinoma"]
-        demo_model = models.resnet50(weights=None)
-        demo_model.fc = nn.Linear(demo_model.fc.in_features, 4)
-        demo_model.eval()
-        return demo_model, classes, demo_model.layer4[-1], "resnet50"
+    if not checkpoint_path.exists():
+        import urllib.request
+        checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+        url = "https://huggingface.co/vigocandra/lung-cancer-classification-models/resolve/main/resnet50_best_model.pt"
+        urllib.request.urlretrieve(url, checkpoint_path)
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
     classes: list[str] = list(checkpoint["classes"])
     num_classes = len(classes)
