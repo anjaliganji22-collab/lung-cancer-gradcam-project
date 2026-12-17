@@ -1,813 +1,291 @@
-"""Streamlit Lung CT Screening & Explainable AI (XAI) Research Workspace."""
-
-from __future__ import annotations
-
-import sys
-import tempfile
+import os
+import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Dict, List, Tuple
 
 import cv2
 import numpy as np
-import pandas as pd
 import streamlit as st
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 from PIL import Image
+from torchvision import models, transforms
+
+# Page configuration
+st.set_page_config(
+    page_title="Lung Cancer CT & Grad-CAM",
+    page_icon="🫁",
+    layout="wide",
+)
+
+CLASSES: List[str] = ["Normal", "Benign", "Malignant"]
+IMG_SIZE: int = 224
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-SRC_DIR = PROJECT_ROOT / "src"
-APP_DIR = Path(__file__).resolve().parent
-for path_entry in (str(PROJECT_ROOT), str(SRC_DIR), str(APP_DIR)):
-    if path_entry not in sys.path:
-        sys.path.insert(0, path_entry)
-
-from batch_compare import compare_models
-from chatbot_utils import DISCLAIMERS, QUICK_PROMPTS, SUPPORTED_LANGUAGES, answer_question
-from dicom_utils import load_dicom_file, load_dicom_series, load_image_or_dicom
-from history_utils import append_history_entry, clear_history, load_history
-from report_utils import build_pdf_report
-from risk_calc import calculate_patient_risk
-from xai import (
-    capture_activations_and_grads,
-    compute_gradcam,
-    compute_gradcam_pp,
-    compute_scorecam,
-    create_overlay_panel,
-    load_model,
-    predict,
-    preprocess_pil_image,
-    render_comparison_image,
-)
-
 MODELS_DIR = PROJECT_ROOT / "models"
-DATA_TEST_DIR = PROJECT_ROOT / "data" / "test"
-HISTORY_PATH = PROJECT_ROOT / "outputs" / "scan_history.json"
-
-DEMO_USERS: dict[str, dict[str, Any]] = {
-    "dr.sharma": {
-        "password": "pulmo2026",
-        "name": "Dr. A. Sharma",
-        "role": "Pulmonologist",
-        "can_edit_notes": True,
-    },
-    "dr.ananya": {
-        "password": "rad2026",
-        "name": "Dr. Ananya Rao",
-        "role": "Radiologist",
-        "can_edit_notes": True,
-    },
-    "researcher": {
-        "password": "demo123",
-        "name": "Research Demo",
-        "role": "Researcher",
-        "can_edit_notes": False,
-    },
-}
-
-CT_WINDOWS: dict[str, tuple[float | None, float | None]] = {
-    "Lung Window (WL -600, WW 1500)": (-600.0, 1500.0),
-    "Mediastinal Window (WL 40, WW 400)": (40.0, 400.0),
-    "Auto Min-Max": (None, None),
-}
-
-PORTALS: tuple[dict[str, str], ...] = (
-    {
-        "key": "clinician",
-        "title": "🩺 Clinician Portal",
-        "description": (
-            "Upload CT or multi-slice DICOM scans, inspect Grad-CAM / Grad-CAM++ / Score-CAM "
-            "heatmaps, review scan history, and download PDF reports."
-        ),
-        "default_user": "dr.sharma",
-    },
-    {
-        "key": "patient_qa",
-        "title": "💬 Patient Risk & Q&A Portal",
-        "description": (
-            "Calculate baseline lung screening risk and ask questions about scan results, "
-            "terms, and heatmaps in English, Kannada, and Hindi."
-        ),
-        "default_user": "dr.ananya",
-    },
-    {
-        "key": "model_batch",
-        "title": "📊 Model & Batch Portal",
-        "description": (
-            "Compare ResNet50 vs. EfficientNet-B0 on batch CT uploads with confidence scores, "
-            "inference speed, and risk flags."
-        ),
-        "default_user": "researcher",
-    },
-)
 
 
-@st.cache_resource(show_spinner="Loading PyTorch checkpoint...")
-def get_cached_model(model_key: str) -> tuple[torch.nn.Module, list[str], torch.nn.Module, str]:
-    """Load and cache ResNet50 or EfficientNet-B0 checkpoint."""
-    ckpt_name = "resnet50_lung.pth" if model_key == "ResNet50" else "efficientnet_lung.pth"
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return load_model(MODELS_DIR / ckpt_name, device=device)
+def get_device() -> torch.device:
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
-def init_session_state() -> None:
-    """Initialize required Streamlit session state keys."""
-    defaults: dict[str, Any] = {
-        "user": None,
-        "active_portal": "clinician",
-        "latest_analysis": None,
-        "sample_image_path": None,
-        "chat_messages": [],
-        "doctor_notes": "",
-    }
-    for key, val in defaults.items():
-        if key not in st.session_state:
-            st.session_state[key] = val
+def download_if_url(url: str, dest_path: Path) -> bool:
+    """Download checkpoint if a valid URL is provided; return True if file exists and is non-empty."""
+    if dest_path.exists() and dest_path.stat().st_size > 1024:
+        return True
+    if not url:
+        return False
+    try:
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=60) as resp, open(dest_path, "wb") as out:
+            data = resp.read()
+            if not data or len(data) < 1024:
+                return False
+            out.write(data)
+        return True
+    except Exception as exc:
+        st.warning(f"Could not download weights from URL ({exc}). Using fallback weights.")
+        return False
 
 
-@st.dialog("ℹ️ Lung Cancer Detection Using Grad-CAM — Prototype Info")
-def show_prototype_info_dialog() -> None:
-    """Display prototype architecture, benchmark highlights, and educational disclaimer."""
-    st.markdown(
-        """
-        **Lung Cancer Detection Using Grad-CAM** is an educational and research prototype built on
-        the **IQ-OTH/NCCD** lung CT dataset (`1,097` scans across `Normal`, `Benign`, and `Malignant`).
+def extract_state_dict(checkpoint: object) -> Dict[str, torch.Tensor]:
+    """Safely extract a model state_dict from raw state_dict or wrapped checkpoint dicts."""
+    if not isinstance(checkpoint, dict):
+        raise ValueError(f"Expected checkpoint dictionary, got {type(checkpoint).__name__}")
 
-        **Key Capabilities:**
-        - **Dual Backbones:** Pretrained `ResNet50` (`92.73%` test accuracy) and `EfficientNet-B0` (`100.00%` test accuracy, `~21.9 ms/image` on CPU).
-        - **3-Method XAI:** Side-by-side `Grad-CAM`, `Grad-CAM++`, and `Score-CAM` visual attribution overlays.
-        - **DICOM & Clinical Workflow:** CT windowing, multi-slice DICOM slider, baseline risk scoring, batch triage, scan history, PDF reporting, and English / Kannada / Hindi Q&A.
-        """
-    )
-    st.warning(
-        "⚠️ Educational Research Prototype Disclaimer: Not intended for clinical diagnosis or "
-        "medical decision-making without evaluation by a qualified radiologist or pulmonologist."
-    )
+    raw_sd = None
+    for candidate_key in ("model_state_dict", "state_dict", "model", "weights"):
+        if candidate_key in checkpoint and isinstance(checkpoint[candidate_key], dict):
+            raw_sd = checkpoint[candidate_key]
+            break
 
+    if raw_sd is None:
+        raw_sd = checkpoint
 
-def _sign_in_user(username: str, portal_key: str) -> None:
-    """Activate a demo user session for the chosen portal."""
-    user_rec = DEMO_USERS[username]
-    st.session_state.user = {"username": username, **user_rec}
-    st.session_state.active_portal = portal_key
+    cleaned_sd: Dict[str, torch.Tensor] = {}
+    for k, v in raw_sd.items():
+        if not isinstance(k, str) or not torch.is_tensor(v):
+            continue
+        new_key = k.removeprefix("module.").removeprefix("model.")
+        cleaned_sd[new_key] = v
 
+    if not cleaned_sd:
+        raise ValueError("No valid tensor weights found inside checkpoint.")
 
-def render_login_screen() -> None:
-    """Render default Streamlit welcome screen with portal selection and clinician sign-in."""
-    hdr_left, hdr_right = st.columns([4.5, 1.5], vertical_alignment="center")
-    with hdr_left:
-        st.title("🫁 Lung Cancer Detection Using Grad-CAM")
-        st.caption("Select your portal or sign in with clinician credentials to continue.")
-    with hdr_right:
-        if st.button("ℹ️ Prototype Info", key="prototype_info_btn", use_container_width=True):
-            show_prototype_info_dialog()
-
-    card_cols = st.columns(3)
-    for col, portal in zip(card_cols, PORTALS):
-        with col:
-            with st.container(border=True):
-                st.subheader(portal["title"])
-                st.write(portal["description"])
-                if st.button(
-                    "Continue →",
-                    key=f"portal_continue_{portal['key']}",
-                    type="primary",
-                    use_container_width=True,
-                ):
-                    _sign_in_user(portal["default_user"], portal["key"])
-                    st.rerun()
-
-    with st.expander("🔐 Clinician / Role Sign-In with Custom Credentials"):
-        c_left, c_right = st.columns([1.2, 1])
-        with c_left:
-            with st.form("login_form"):
-                username = st.text_input("Username", value="dr.sharma")
-                password = st.text_input("Password", type="password", value="pulmo2026")
-                portal_sel = st.selectbox(
-                    "Target Portal",
-                    options=[p["key"] for p in PORTALS],
-                    format_func=lambda k: next(p["title"] for p in PORTALS if p["key"] == k),
-                )
-                submitted = st.form_submit_button("Sign In", type="primary", use_container_width=True)
-
-            if submitted:
-                user_key = username.strip().lower()
-                user_rec = DEMO_USERS.get(user_key)
-                if user_rec and password == user_rec["password"]:
-                    _sign_in_user(user_key, portal_sel)
-                    st.rerun()
-                else:
-                    st.error("Invalid username or password.")
-
-        with c_right:
-            st.markdown(
-                """
-                **Demo Accounts**
-
-                | Username | Password | Role |
-                | :--- | :--- | :--- |
-                | `dr.sharma` | `pulmo2026` | Pulmonologist |
-                | `dr.ananya` | `rad2026` | Radiologist |
-                | `researcher` | `demo123` | Researcher |
-                """
-            )
+    return cleaned_sd
 
 
-def render_sidebar_profile_and_risk() -> tuple[dict[str, Any], dict[str, Any]]:
-    """Render clinician session info and Patient Risk Calculator in the sidebar."""
-    user = st.session_state.user
-    st.sidebar.markdown(f"### 👤 Signed In: {user['name']}")
-    st.sidebar.caption(f"Role: **{user['role']}** (`{user['username']}`)")
-    if st.sidebar.button("🚪 Sign Out", use_container_width=True):
-        st.session_state.user = None
-        st.session_state.latest_analysis = None
-        st.rerun()
-
-    st.sidebar.divider()
-    st.sidebar.header("🩺 Patient Risk Calculator")
-    patient_id = st.sidebar.text_input("Patient ID / Name", value="PT-1001")
-    age = st.sidebar.number_input("Age (years)", min_value=0, max_value=120, value=58, step=1)
-    smoker_choice = st.sidebar.radio("Smoking Status", options=["No", "Yes"], index=1, horizontal=True)
-    is_smoker = smoker_choice == "Yes"
-    max_smoke = max(int(age), 0)
-    default_smoke = min(20, max_smoke) if is_smoker else 0
-    smoking_years = st.sidebar.slider(
-        "Years of Smoking",
-        min_value=0,
-        max_value=max(max_smoke, 1),
-        value=default_smoke,
-        disabled=(max_smoke == 0),
-    )
-    if max_smoke == 0:
-        smoking_years = 0
-    family_choice = st.sidebar.radio(
-        "Family History of Lung Cancer", options=["No", "Yes"], index=0, horizontal=True
-    )
-    family_history = family_choice == "Yes"
-
-    risk_result = calculate_patient_risk(
-        age=int(age),
-        is_smoker=is_smoker,
-        smoking_years=int(smoking_years),
-        family_history=family_history,
-    )
-
-    level = risk_result["risk_level"]
-    score = risk_result["risk_score"]
-    if level == "High":
-        st.sidebar.error(f"🔴 Baseline Risk: **{level}** ({score}/100)")
-    elif level == "Medium":
-        st.sidebar.warning(f"🟡 Baseline Risk: **{level}** ({score}/100)")
+def build_architecture(arch_name: str, num_classes: int = len(CLASSES)) -> Tuple[nn.Module, nn.Module]:
+    """Build ResNet50 or EfficientNet-B0 and return (model, target_conv_layer)."""
+    if arch_name == "EfficientNet-B0":
+        model = models.efficientnet_b0(weights=None)
+        in_features = model.classifier[1].in_features
+        model.classifier[1] = nn.Linear(in_features, num_classes)
+        target_layer = model.features[-1]
     else:
-        st.sidebar.success(f"🟢 Baseline Risk: **{level}** ({score}/100)")
+        model = models.resnet50(weights=None)
+        in_features = model.fc.in_features
+        model.fc = nn.Linear(in_features, num_classes)
+        target_layer = model.layer4[-1]
 
-    with st.sidebar.expander("Risk Factors Breakdown"):
-        for factor in risk_result["factors"]:
-            st.markdown(f"- {factor}")
+    return model, target_layer
 
-    patient_info = {
-        "patient_id": patient_id.strip() or "PT-1001",
-        "age": int(age),
-        "is_smoker": is_smoker,
-        "smoking_years": int(smoking_years),
-        "family_history": family_history,
+
+def get_hf_url_for_arch(arch_name: str) -> str:
+    """Read optional Hugging Face checkpoint URL from st.secrets or environment variables."""
+    key_map = {
+        "ResNet50": ("RESNET50_CKPT_URL", "resnet50_ckpt_url"),
+        "EfficientNet-B0": ("EFFICIENTNET_CKPT_URL", "efficientnet_ckpt_url"),
     }
-    return patient_info, risk_result
+    env_key, secret_key = key_map.get(arch_name, ("", ""))
+
+    if env_key and os.environ.get(env_key):
+        return os.environ[env_key].strip()
+
+    try:
+        if secret_key and secret_key in st.secrets:
+            return str(st.secrets[secret_key]).strip()
+    except Exception:
+        pass
+
+    return ""
 
 
-def load_uploaded_slices(
-    uploaded_files: list[Any],
-    sample_path: Path | None,
-    window_center: float | None,
-    window_width: float | None,
-) -> tuple[list[Image.Image], list[dict[str, Any]], str]:
-    """Load uploaded .jpg/.png/.dcm files (single or multi-slice) or a selected sample test image."""
-    if uploaded_files:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp_root = Path(tmp_dir)
-            saved_paths: list[Path] = []
-            for idx, uf in enumerate(uploaded_files):
-                target = tmp_root / f"{idx:03d}_{uf.name}"
-                target.write_bytes(uf.getvalue())
-                saved_paths.append(target)
+@st.cache_resource(show_spinner="Loading model weights...")
+def load_classifier(arch_name: str) -> Tuple[nn.Module, nn.Module, str]:
+    """Load model checkpoint safely without KeyError on pure state_dict files."""
+    device = get_device()
+    model, target_layer = build_architecture(arch_name, num_classes=len(CLASSES))
 
-            dcm_paths = [p for p in saved_paths if p.suffix.lower() == ".dcm"]
-            if len(dcm_paths) > 1:
-                slices, metas = load_dicom_series(
-                    tmp_root, window_center=window_center, window_width=window_width
-                )
-                return slices, metas, f"{len(dcm_paths)} DICOM slices"
+    filename = "efficientnet_lung.pth" if arch_name == "EfficientNet-B0" else "resnet50_lung.pth"
+    ckpt_path = MODELS_DIR / filename
+    hf_url = get_hf_url_for_arch(arch_name)
 
-            slices, metas = load_image_or_dicom(
-                saved_paths[0], window_center=window_center, window_width=window_width
-            )
-            return slices, metas, uploaded_files[0].name
+    has_file = download_if_url(hf_url, ckpt_path)
+    status_note = f"Loaded fine-tuned checkpoint ({ckpt_path.name})"
 
-    if sample_path is not None and sample_path.exists():
-        slices, metas = load_image_or_dicom(
-            sample_path, window_center=window_center, window_width=window_width
-        )
-        return slices, metas, sample_path.name
-
-    return [], [], ""
-
-
-def run_single_model_xai(
-    model_key: str,
-    pil_slice: Image.Image,
-    image_name: str,
-) -> dict[str, Any]:
-    """Run prediction and Grad-CAM, Grad-CAM++, Score-CAM on one PIL slice."""
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model, classes, target_layer, arch = get_cached_model(model_key)
-    input_tensor, orig_bgr = preprocess_pil_image(pil_slice)
-
-    pred_idx, pred_label, prob_map = predict(model, input_tensor, classes, device)
-    activations, grads = capture_activations_and_grads(
-        model=model,
-        target_layer=target_layer,
-        input_tensor=input_tensor,
-        class_idx=pred_idx,
-        device=device,
-    )
-
-    gradcam = compute_gradcam(activations, grads)
-    gradcam_pp = compute_gradcam_pp(activations, grads)
-    scorecam, scorecam_label = compute_scorecam(
-        model=model,
-        target_layer=target_layer,
-        input_tensor=input_tensor,
-        class_idx=pred_idx,
-        device=device,
-    )
-
-    panels = [
-        ("Grad-CAM", gradcam),
-        ("Grad-CAM++", gradcam_pp),
-        (scorecam_label, scorecam),
-    ]
-    overlay_images: list[tuple[str, Image.Image]] = []
-    for title, cam in panels:
-        panel_bgr = create_overlay_panel(orig_bgr, cam, title, panel_size=320)
-        panel_rgb = cv2.cvtColor(panel_bgr, cv2.COLOR_BGR2RGB)
-        overlay_images.append((title, Image.fromarray(panel_rgb)))
-
-    comparison_bgr = render_comparison_image(
-        orig_bgr=orig_bgr,
-        panels=panels,
-        pred_label=pred_label,
-        prob_map=prob_map,
-        arch=arch,
-        image_name=image_name,
-    )
-    comparison_pil = Image.fromarray(cv2.cvtColor(comparison_bgr, cv2.COLOR_BGR2RGB))
-
-    return {
-        "model_key": model_key,
-        "arch": arch,
-        "predicted_class": pred_label,
-        "confidence": prob_map[pred_label],
-        "prob_map": prob_map,
-        "overlay_images": overlay_images,
-        "comparison_pil": comparison_pil,
-    }
-
-
-def compute_risk_flag(pred_class: str, agree: bool, baseline_risk: str) -> str:
-    """Compute a concise triage priority flag for batch CT scans."""
-    if pred_class == "Malignant" or baseline_risk == "High":
-        return "HIGH PRIORITY"
-    if not agree or pred_class == "Benign" or baseline_risk == "Medium":
-        return "REVIEW"
-    return "ROUTINE"
-
-
-def render_single_scan_tab(patient_info: dict[str, Any], risk_result: dict[str, Any]) -> None:
-    """Render Feature 3, 4, and 8: Single CT / Multi-Slice DICOM + 3-Method XAI + PDF download."""
-    st.subheader("🩻 Single CT Scan & 3-Method XAI Viewer")
-
-    ctrl_col1, ctrl_col2, ctrl_col3 = st.columns([1.4, 1.1, 1.0])
-    with ctrl_col1:
-        uploaded_files = st.file_uploader(
-            "📤 Upload CT image (.jpg, .png) or DICOM slice(s) (.dcm)",
-            type=["jpg", "jpeg", "png", "dcm"],
-            accept_multiple_files=True,
-        )
-    with ctrl_col2:
-        model_choice = st.selectbox(
-            "Model Selection",
-            options=["EfficientNet-B0", "ResNet50", "Compare Both (ResNet50 vs EfficientNet-B0)"],
-        )
-    with ctrl_col3:
-        window_choice = st.selectbox("CT Window (for DICOM)", options=list(CT_WINDOWS.keys()))
-
-    sample_cols = st.columns(4)
-    for idx, cls_name in enumerate(("Malignant", "Benign", "Normal")):
-        cls_dir = DATA_TEST_DIR / cls_name
-        sample_files = sorted(cls_dir.glob("*.jpg")) if cls_dir.is_dir() else []
-        if sample_files and sample_cols[idx].button(f"Sample {cls_name} CT", use_container_width=True):
-            st.session_state.sample_image_path = sample_files[0]
-    if sample_cols[3].button("Clear Sample", use_container_width=True):
-        st.session_state.sample_image_path = None
-
-    wc, ww = CT_WINDOWS[window_choice]
-    slices, metas, scan_label = load_uploaded_slices(
-        uploaded_files=uploaded_files or [],
-        sample_path=st.session_state.sample_image_path,
-        window_center=wc,
-        window_width=ww,
-    )
-
-    if not slices:
-        st.info("Upload a `.jpg`, `.png`, or `.dcm` file (or click a sample CT button above) to begin.")
-        return
-
-    slice_idx = 0
-    if len(slices) > 1:
-        slice_idx = (
-            st.slider(
-                f"Multi-Slice DICOM Viewer ({len(slices)} slices)",
-                min_value=1,
-                max_value=len(slices),
-                value=1,
-            )
-            - 1
-        )
-        scan_display_name = f"{scan_label} [Slice {slice_idx + 1}/{len(slices)}]"
+    if has_file:
+        try:
+            checkpoint = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+            sd = extract_state_dict(checkpoint)
+            missing, unexpected = model.load_state_dict(sd, strict=False)
+            if missing:
+                status_note += f" — {len(missing)} keys initialized freshly"
+        except Exception as exc:
+            status_note = f"Checkpoint load fallback ({exc}); running untrained head"
     else:
-        scan_display_name = scan_label
-
-    active_slice = slices[slice_idx]
-    active_meta = metas[slice_idx]
-
-    preview_col, meta_col = st.columns([1, 1.4])
-    with preview_col:
-        st.image(active_slice, caption=f"Input CT: {scan_display_name}", use_container_width=True)
-    with meta_col:
-        st.markdown("**Patient & Risk Summary**")
-        st.write(
-            f"Patient: `{patient_info['patient_id']}` | Age: `{patient_info['age']}` | "
-            f"Baseline Risk: **{risk_result['risk_level']}** ({risk_result['risk_score']}/100)"
+        status_note = (
+            f"No local checkpoint at models/{filename} and no URL configured; "
+            "running with randomly initialized classification head."
         )
-        with st.expander("Image / DICOM Metadata", expanded=(active_meta.get("source_type") == "dicom")):
-            st.json(active_meta)
 
-        run_clicked = st.button("🔍 Run Prediction & 3-Method XAI", type="primary", use_container_width=True)
+    model.to(device)
+    model.eval()
+    return model, target_layer, status_note
 
-    if run_clicked:
-        with st.spinner("Running classification and generating Grad-CAM, Grad-CAM++, Score-CAM..."):
-            if model_choice == "Compare Both (ResNet50 vs EfficientNet-B0)":
-                eff_res = run_single_model_xai("EfficientNet-B0", active_slice, scan_display_name)
-                res_res = run_single_model_xai("ResNet50", active_slice, scan_display_name)
-                analysis_bundle = {
-                    "mode": "compare",
-                    "primary": eff_res,
-                    "secondary": res_res,
-                    "scan_name": scan_display_name,
-                    "ct_image": active_slice,
-                    "patient_info": patient_info,
-                    "risk_result": risk_result,
-                }
-                model_logged = "ResNet50 + EfficientNet-B0"
+
+def preprocess_image(pil_img: Image.Image) -> Tuple[torch.Tensor, np.ndarray]:
+    """Convert uploaded CT image to normalized tensor and RGB display array."""
+    rgb_img = pil_img.convert("RGB").resize((IMG_SIZE, IMG_SIZE), Image.Resampling.BILINEAR)
+    rgb_np = np.array(rgb_img, dtype=np.uint8)
+
+    tf = transforms.Compose([
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+    ])
+    tensor = tf(rgb_img).unsqueeze(0)
+    return tensor, rgb_np
+
+
+def compute_gradcam(
+    model: nn.Module,
+    target_layer: nn.Module,
+    input_tensor: torch.Tensor,
+    rgb_np: np.ndarray,
+) -> Tuple[str, float, List[float], np.ndarray]:
+    """Run forward + backward pass and generate Grad-CAM heatmap overlay."""
+    device = get_device()
+    input_tensor = input_tensor.to(device).requires_grad_(True)
+
+    activations: List[torch.Tensor] = []
+    gradients: List[torch.Tensor] = []
+
+    def forward_hook(_module, _inp, output):
+        activations.append(output)
+
+    def backward_hook(_module, _grad_in, grad_out):
+        if grad_out and grad_out[0] is not None:
+            gradients.append(grad_out[0])
+
+    fwd_handle = target_layer.register_forward_hook(forward_hook)
+    bwd_handle = target_layer.register_full_backward_hook(backward_hook)
+
+    try:
+        model.zero_grad(set_to_none=True)
+        logits = model(input_tensor)
+        probs = F.softmax(logits, dim=1)[0]
+        pred_idx = int(torch.argmax(probs).item())
+        confidence = float(probs[pred_idx].item())
+
+        score = logits[0, pred_idx]
+        score.backward()
+
+        if activations and gradients:
+            act = activations[0].detach()
+            grad = gradients[0].detach()
+            weights = torch.mean(grad, dim=(2, 3), keepdim=True)
+            cam = torch.sum(weights * act, dim=1, keepdim=True)
+            cam = F.relu(cam)
+            cam = F.interpolate(
+                cam,
+                size=(IMG_SIZE, IMG_SIZE),
+                mode="bilinear",
+                align_corners=False,
+            )
+            cam_np = cam.squeeze().cpu().numpy()
+            cam_min, cam_max = float(cam_np.min()), float(cam_np.max())
+            if cam_max > cam_min:
+                cam_np = (cam_np - cam_min) / (cam_max - cam_min)
             else:
-                primary_res = run_single_model_xai(model_choice, active_slice, scan_display_name)
-                analysis_bundle = {
-                    "mode": "single",
-                    "primary": primary_res,
-                    "secondary": None,
-                    "scan_name": scan_display_name,
-                    "ct_image": active_slice,
-                    "patient_info": patient_info,
-                    "risk_result": risk_result,
-                }
-                model_logged = model_choice
+                cam_np = np.zeros_like(cam_np)
+        else:
+            cam_np = np.zeros((IMG_SIZE, IMG_SIZE), dtype=np.float32)
 
-            st.session_state.doctor_notes = ""
-            st.session_state.latest_analysis = analysis_bundle
-            append_history_entry(
-                HISTORY_PATH,
-                {
-                    "clinician": st.session_state.user["name"],
-                    "role": st.session_state.user["role"],
-                    "patient_id": patient_info["patient_id"],
-                    "age": patient_info["age"],
-                    "risk_level": risk_result["risk_level"],
-                    "risk_score": risk_result["risk_score"],
-                    "scan_name": scan_display_name,
-                    "model": model_logged,
-                    "predicted_class": analysis_bundle["primary"]["predicted_class"],
-                    "confidence": round(analysis_bundle["primary"]["confidence"] * 100.0, 2),
-                    "notes": st.session_state.doctor_notes.strip(),
-                },
-            )
+        heatmap_uint8 = np.uint8(255 * cam_np)
+        heatmap_color = cv2.applyColorMap(heatmap_uint8, cv2.COLORMAP_JET)
+        heatmap_rgb = cv2.cvtColor(heatmap_color, cv2.COLOR_BGR2RGB)
+        overlay = cv2.addWeighted(rgb_np, 0.6, heatmap_rgb, 0.4, 0)
 
-    bundle = st.session_state.latest_analysis
-    if not bundle:
-        return
-
-    st.divider()
-    primary = bundle["primary"]
-    secondary = bundle["secondary"]
-
-    if bundle["mode"] == "compare" and secondary is not None:
-        c1, c2 = st.columns(2)
-        with c1:
-            st.markdown(f"### EfficientNet-B0: **{primary['predicted_class']}** ({primary['confidence'] * 100:.2f}%)")
-            st.bar_chart(pd.Series(primary["prob_map"], name="Probability"))
-        with c2:
-            st.markdown(f"### ResNet50: **{secondary['predicted_class']}** ({secondary['confidence'] * 100:.2f}%)")
-            st.bar_chart(pd.Series(secondary["prob_map"], name="Probability"))
-
-        xai_tab1, xai_tab2 = st.tabs(["EfficientNet-B0 XAI Overlays", "ResNet50 XAI Overlays"])
-        with xai_tab1:
-            cols = st.columns(3)
-            for col, (title, img) in zip(cols, primary["overlay_images"]):
-                col.image(img, caption=title, use_container_width=True)
-        with xai_tab2:
-            cols = st.columns(3)
-            for col, (title, img) in zip(cols, secondary["overlay_images"]):
-                col.image(img, caption=title, use_container_width=True)
-    else:
-        m1, m2, m3 = st.columns(3)
-        m1.metric("Model", primary["model_key"])
-        m2.metric("Predicted Class", primary["predicted_class"])
-        m3.metric("Confidence", f"{primary['confidence'] * 100:.2f}%")
-        st.bar_chart(pd.Series(primary["prob_map"], name="Class Probabilities"))
-
-        st.markdown("### 🔥 3-Method Explainable AI (XAI) Overlays")
-        cols = st.columns(3)
-        for col, (title, img) in zip(cols, primary["overlay_images"]):
-            col.image(img, caption=title, use_container_width=True)
-
-    st.divider()
-    st.markdown("### 📝 Clinician Notes & One-Click PDF Report")
-    can_edit = st.session_state.user["can_edit_notes"]
-    default_suggestion = (
-        f"AI prototype predicted {primary['predicted_class']} ({primary['confidence'] * 100:.1f}% confidence). "
-        f"Baseline patient risk is {risk_result['risk_level']} ({risk_result['risk_score']}/100). "
-        "Correlate with radiologist review and clinical history."
-    )
-    notes_val = st.text_area(
-        "Doctor's Notes / Clinical Suggestion",
-        value=st.session_state.doctor_notes or default_suggestion,
-        height=90,
-        disabled=not can_edit,
-    )
-    if can_edit:
-        st.session_state.doctor_notes = notes_val
-
-    pdf_bytes = build_pdf_report(
-        clinician_name=st.session_state.user["name"],
-        clinician_role=st.session_state.user["role"],
-        patient_info=bundle["patient_info"],
-        risk_result=bundle["risk_result"],
-        scan_name=bundle["scan_name"],
-        model_label=primary["model_key"],
-        predicted_class=primary["predicted_class"],
-        confidence=primary["confidence"],
-        prob_map=primary["prob_map"],
-        ct_image=bundle["ct_image"],
-        xai_image=primary["comparison_pil"],
-        doctor_notes=notes_val,
-    )
-    st.download_button(
-        label="📄 Download PDF Report",
-        data=pdf_bytes,
-        file_name=f"lung_ct_report_{bundle['patient_info']['patient_id']}.pdf",
-        mime="application/pdf",
-        type="primary",
-    )
-
-
-def render_batch_tab(risk_result: dict[str, Any]) -> None:
-    """Render Feature 5: Batch CT upload and ResNet50 vs EfficientNet comparison."""
-    st.subheader("📦 Batch CT Upload & Model Comparison")
-    batch_uploads = st.file_uploader(
-        "📤 Upload multiple CT scans (5-10+ .jpg, .png, or .dcm files)",
-        type=["jpg", "jpeg", "png", "dcm"],
-        accept_multiple_files=True,
-        key="batch_uploader",
-    )
-    use_samples = st.button("🧪 Run Batch Demo on 6 Sample Test Scans (2 per class)")
-
-    if not batch_uploads and not use_samples:
-        st.info("Upload multiple CT scans above or click the sample batch button to compare ResNet50 vs EfficientNet-B0.")
-        return
-
-    with st.spinner("Running batched ResNet50 and EfficientNet-B0 inference..."):
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp_root = Path(tmp_dir)
-            staged_paths: list[Path] = []
-
-            if batch_uploads:
-                for idx, uf in enumerate(batch_uploads):
-                    raw_path = tmp_root / f"{idx:03d}_{uf.name}"
-                    raw_path.write_bytes(uf.getvalue())
-                    if raw_path.suffix.lower() == ".dcm":
-                        slices, _ = load_dicom_file(raw_path)
-                        png_path = tmp_root / f"{idx:03d}_{Path(uf.name).stem}.png"
-                        slices[0].save(png_path)
-                        staged_paths.append(png_path)
-                    else:
-                        staged_paths.append(raw_path)
-            else:
-                for cls_name in ("Benign", "Malignant", "Normal"):
-                    cls_dir = DATA_TEST_DIR / cls_name
-                    if cls_dir.is_dir():
-                        staged_paths.extend(sorted(cls_dir.glob("*.jpg"))[:2])
-
-            if not staged_paths:
-                st.warning("No valid images found for batch inference.")
-                return
-
-            summary = compare_models(staged_paths)
-
-    c1, c2, c3 = st.columns(3)
-    c1.metric(
-        "Model Agreement",
-        f"{summary['agreement_count']}/{summary['total_images']} ({summary['agreement_rate'] * 100:.1f}%)",
-    )
-    c2.metric(
-        "ResNet50 Avg Inference",
-        f"{summary['resnet50']['avg_inference_ms']:.2f} ms/img",
-        delta=f"Conf: {summary['resnet50']['avg_confidence'] * 100:.1f}%",
-    )
-    c3.metric(
-        "EfficientNet-B0 Avg Inference",
-        f"{summary['efficientnet_b0']['avg_inference_ms']:.2f} ms/img",
-        delta=f"Conf: {summary['efficientnet_b0']['avg_confidence'] * 100:.1f}%",
-    )
-
-    rows = []
-    for item in summary["per_image"]:
-        flag = compute_risk_flag(
-            pred_class=item["efficientnet_pred"],
-            agree=item["agree"],
-            baseline_risk=risk_result["risk_level"],
-        )
-        rows.append(
-            {
-                "Scan": item["image"],
-                "ResNet50 Pred": item["resnet50_pred"],
-                "ResNet50 Conf (%)": round(item["resnet50_conf"] * 100, 2),
-                "EfficientNet Pred": item["efficientnet_pred"],
-                "EfficientNet Conf (%)": round(item["efficientnet_conf"] * 100, 2),
-                "Agree": "Yes" if item["agree"] else "No",
-                "Risk Flag": flag,
-            }
-        )
-
-    df = pd.DataFrame(rows)
-    st.dataframe(df, use_container_width=True)
-    st.download_button(
-        "⬇️ Download Batch Summary CSV",
-        data=df.to_csv(index=False).encode("utf-8"),
-        file_name="batch_ct_comparison.csv",
-        mime="text/csv",
-    )
-
-
-def render_history_tab() -> None:
-    """Render Feature 6: Doctor Dashboard & Scan History."""
-    st.subheader("📚 Doctor Dashboard & Scan History")
-    entries = load_history(HISTORY_PATH)
-    if not entries:
-        st.info("No scans have been logged yet. Run a scan in the Single CT + XAI tab to record history.")
-        return
-
-    df = pd.DataFrame(entries)
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Total Analyzed Scans", len(df))
-    m2.metric("Malignant Predictions", int((df["predicted_class"] == "Malignant").sum()))
-    m3.metric("High-Risk Patients", int((df["risk_level"] == "High").sum()))
-    m4.metric("Unique Patients", int(df["patient_id"].nunique()))
-
-    f1, f2 = st.columns(2)
-    class_filter = f1.multiselect(
-        "Filter by Predicted Class",
-        options=sorted(df["predicted_class"].unique().tolist()),
-        default=sorted(df["predicted_class"].unique().tolist()),
-    )
-    risk_filter = f2.multiselect(
-        "Filter by Patient Risk Level",
-        options=sorted(df["risk_level"].unique().tolist()),
-        default=sorted(df["risk_level"].unique().tolist()),
-    )
-    filtered = df[df["predicted_class"].isin(class_filter) & df["risk_level"].isin(risk_filter)]
-    st.dataframe(filtered, use_container_width=True)
-
-    btn1, btn2 = st.columns([1, 4])
-    btn1.download_button(
-        "⬇️ Export History CSV",
-        data=filtered.to_csv(index=False).encode("utf-8"),
-        file_name="scan_history.csv",
-        mime="text/csv",
-    )
-    if btn2.button("🗑️ Clear Saved History"):
-        clear_history(HISTORY_PATH)
-        st.rerun()
-
-
-def render_chatbot_tab(patient_info: dict[str, Any], risk_result: dict[str, Any]) -> None:
-    """Render Feature 7: Patient Risk summary + Multilingual Report Chatbot (EN/KN/HI)."""
-    st.subheader("💬 Patient Risk Summary & Multilingual Q&A (English / ಕನ್ನಡ / हिन्दी)")
-    r1, r2, r3 = st.columns(3)
-    r1.metric("Patient ID", patient_info["patient_id"])
-    r2.metric("Baseline Risk Level", risk_result["risk_level"])
-    r3.metric("Baseline Risk Score", f"{risk_result['risk_score']}/100")
-    st.caption(f"Contributing factors: {risk_result['factors_summary']} (adjust inputs in the sidebar)")
-    st.divider()
-
-    language = st.selectbox("🌐 Select Language", options=list(SUPPORTED_LANGUAGES))
-    st.warning(f"⚠️ {DISCLAIMERS[language]}")
-
-    bundle = st.session_state.latest_analysis
-    scan_context = None
-    if bundle:
-        scan_context = {
-            "scan_name": bundle["scan_name"],
-            "model_label": bundle["primary"]["model_key"],
-            "predicted_class": bundle["primary"]["predicted_class"],
-            "confidence": bundle["primary"]["confidence"],
-            "risk_level": bundle["risk_result"]["risk_level"],
-            "risk_score": bundle["risk_result"]["risk_score"],
-        }
-
-    st.caption("Quick Questions:")
-    q_cols = st.columns(2)
-    chosen_prompt: str | None = None
-    for idx, prompt_text in enumerate(QUICK_PROMPTS[language]):
-        if q_cols[idx % 2].button(prompt_text, key=f"quick_q_{language}_{idx}", use_container_width=True):
-            chosen_prompt = prompt_text
-
-    user_prompt = st.chat_input("Ask about scan results, Normal/Benign/Malignant, subtypes, or XAI heatmaps...")
-    prompt = chosen_prompt or user_prompt
-
-    if prompt:
-        reply = answer_question(prompt, language=language, scan_context=scan_context)
-        st.session_state.chat_messages.append({"role": "user", "content": prompt})
-        st.session_state.chat_messages.append({"role": "assistant", "content": reply})
-
-    for msg in st.session_state.chat_messages:
-        with st.chat_message(msg["role"]):
-            st.markdown(msg["content"])
+        return CLASSES[pred_idx], confidence, [float(p) for p in probs.detach().cpu()], overlay
+    finally:
+        fwd_handle.remove()
+        bwd_handle.remove()
 
 
 def main() -> None:
-    """Main Streamlit entrypoint."""
-    st.set_page_config(
-        page_title="Lung Cancer Detection Using Grad-CAM",
-        page_icon="🫁",
-        layout="wide",
+    st.title("🫁 Lung Cancer CT Classification & Grad-CAM")
+    st.caption(
+        "Academic & research prototype using CNNs and Grad-CAM explainability. "
+        "Not for clinical diagnosis."
     )
-    init_session_state()
 
-    if st.session_state.user is None:
-        render_login_screen()
+    with st.sidebar:
+        st.header("Model Settings")
+        arch_choice = st.selectbox(
+            "Select Backbone",
+            options=["EfficientNet-B0", "ResNet50"],
+            index=0,
+        )
+        st.markdown(
+            "Optional: set `EFFICIENTNET_CKPT_URL` or `RESNET50_CKPT_URL` "
+            "in Streamlit Cloud Secrets to download `.pth` weights automatically."
+        )
+
+    model, target_layer, status_note = load_classifier(arch_choice)
+    st.info(status_note)
+
+    uploaded_file = st.file_uploader(
+        "Upload a Lung CT Scan (PNG, JPG, JPEG)",
+        type=["png", "jpg", "jpeg"],
+    )
+
+    if uploaded_file is None:
+        st.write("Upload a CT scan image above to view class probabilities and a Grad-CAM heatmap.")
         return
 
-    patient_info, risk_result = render_sidebar_profile_and_risk()
-
-    st.title("🫁 Lung Cancer Detection Using Grad-CAM")
-    st.caption(
-        "⚠️ Educational & Research Prototype — Combines ResNet50 / EfficientNet-B0, Grad-CAM / "
-        "Grad-CAM++ / Score-CAM, DICOM windowing, and baseline risk scoring. Not for clinical diagnosis."
+    pil_img = Image.open(uploaded_file)
+    input_tensor, rgb_np = preprocess_image(pil_img)
+    pred_label, confidence, class_probs, overlay_np = compute_gradcam(
+        model=model,
+        target_layer=target_layer,
+        input_tensor=input_tensor,
+        rgb_np=rgb_np,
     )
 
-    tab_order_by_portal = {
-        "clinician": [
-            "🩻 Single CT + XAI & DICOM",
-            "📚 Doctor Dashboard & History",
-            "📦 Batch CT Upload",
-            "💬 Patient Risk & Multilingual Q&A",
-        ],
-        "patient_qa": [
-            "💬 Patient Risk & Multilingual Q&A",
-            "🩻 Single CT + XAI & DICOM",
-            "📚 Doctor Dashboard & History",
-            "📦 Batch CT Upload",
-        ],
-        "model_batch": [
-            "📦 Batch CT Upload",
-            "🩻 Single CT + XAI & DICOM",
-            "📚 Doctor Dashboard & History",
-            "💬 Patient Risk & Multilingual Q&A",
-        ],
-    }
-    ordered_labels = tab_order_by_portal.get(
-        st.session_state.active_portal, tab_order_by_portal["clinician"]
-    )
-    tab_objects = st.tabs(ordered_labels)
-    tab_map = dict(zip(ordered_labels, tab_objects))
+    col1, col2 = st.columns(2)
+    with col1:
+        st.subheader("Original CT Scan")
+        st.image(rgb_np, use_container_width=True)
 
-    with tab_map["🩻 Single CT + XAI & DICOM"]:
-        render_single_scan_tab(patient_info, risk_result)
-    with tab_map["📦 Batch CT Upload"]:
-        render_batch_tab(risk_result)
-    with tab_map["📚 Doctor Dashboard & History"]:
-        render_history_tab()
-    with tab_map["💬 Patient Risk & Multilingual Q&A"]:
-        render_chatbot_tab(patient_info, risk_result)
+    with col2:
+        st.subheader("Grad-CAM Heatmap Overlay")
+        st.image(overlay_np, use_container_width=True)
+
+    st.subheader("Prediction Results")
+    st.metric(
+        label="Predicted Class",
+        value=pred_label,
+        delta=f"{confidence * 100:.2f}% confidence",
+    )
+
+    prob_cols = st.columns(len(CLASSES))
+    for idx, cls_name in enumerate(CLASSES):
+        with prob_cols[idx]:
+            st.metric(label=cls_name, value=f"{class_probs[idx] * 100:.2f}%")
 
 
 if __name__ == "__main__":
     main()
+                          
