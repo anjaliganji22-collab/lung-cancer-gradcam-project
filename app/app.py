@@ -264,10 +264,8 @@ if not st.session_state.logged_in:
 
 
 # ---------- Available Models ----------
-available_models = [f for f in ["efficientnet_b0_best.pth", "resnet50_best.pth"] if os.path.exists(f)]
-if not available_models:
-    st.error("No trained model files found! Upload `efficientnet_b0_best.pth` and/or `resnet50_best.pth` to your GitHub repository.")
-    st.stop()
+available_models = ["resnet50_best.pth"]
+
 
 # ---------- Sidebar: Patient Risk & Navigation ----------
 with st.sidebar:
