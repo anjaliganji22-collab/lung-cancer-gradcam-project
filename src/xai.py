@@ -1,223 +1,162 @@
-from __future__ import annotations
-
+import os
 from pathlib import Path
 import urllib.request
 
 import cv2
 import numpy as np
-from PIL import Image
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
+from PIL import Image
 from torchvision import models, transforms
 
+# --- Paths ---
+BASE_DIR = Path(__file__).resolve().parent.parent
+CHECKPOINT_PATH = BASE_DIR / "models" / "best_model.pth"
+HF_URL = "https://huggingface.co/vigocandra/lung-cancer-classification-models/resolve/main/resnet50_best_model.pt"
 
-def infer_architecture(checkpoint: dict, checkpoint_path: Path | None = None) -> str:
-    """Infer whether the checkpoint is ResNet50 or EfficientNet-B0."""
-    arch = ""
+CLASSES = ["Adenocarcinoma", "Large cell carcinoma", "Normal", "Squamous cell carcinoma"]
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+def infer_architecture(checkpoint):
+    """Detect arch from checkpoint. Default to resnet50 for HF file."""
     if isinstance(checkpoint, dict):
-        arch = str(checkpoint.get("arch") or checkpoint.get("model_name") or "").lower()
-
-    if "efficientnet" in arch:
-        return "efficientnet_b0"
-    if "resnet" in arch:
-        return "resnet50"
-
-    name = checkpoint_path.name.lower() if checkpoint_path is not None else ""
-    if "efficientnet" in name:
-        return "efficientnet_b0"
-    if "resnet" in name:
-        return "resnet50"
-
-    state_dict = (
-        checkpoint.get("model_state_dict")
-        or checkpoint.get("state_dict")
-        or (checkpoint if isinstance(checkpoint, dict) else {})
-    )
-    state_keys = list(state_dict.keys()) if isinstance(state_dict, dict) else []
-
-    if any(str(key).startswith("layer4.") or ".layer4." in str(key) for key in state_keys):
-        return "resnet50"
-    if any(str(key).startswith("features.") or ".features." in str(key) for key in state_keys):
-        return "efficientnet_b0"
-
+        for key in ("arch", "architecture", "model_name", "model_arch"):
+            if key in checkpoint and isinstance(checkpoint[key], str):
+                return checkpoint[key].lower()
+        # Pure state_dict -> check keys
+        sd = checkpoint.get("state_dict", checkpoint.get("model_state_dict", checkpoint))
+        if isinstance(sd, dict):
+            keys = list(sd.keys())
+            if any("layer4" in k for k in keys) and any("fc.weight" in k for k in keys):
+                return "resnet50"
+            if any("features." in k for k in keys):
+                return "efficientnet_b0"
     return "resnet50"
 
+def build_model(arch, num_classes=4):
+    if "efficientnet" in arch:
+        m = models.efficientnet_b0(weights=None)
+        in_f = m.classifier[1].in_features
+        m.classifier[1] = nn.Linear(in_f, num_classes)
+        target = m.features[-1]
+        return m, target
+    # default resnet50
+    m = models.resnet50(weights=None)
+    m.fc = nn.Linear(m.fc.in_features, num_classes)
+    target = m.layer4[-1]
+    return m, target
 
-def load_model(
-    checkpoint_path: Path,
-    device: torch.device,
-) -> tuple[nn.Module, list[str], nn.Module, str]:
-    """Load trained ResNet50 or EfficientNet-B0 checkpoint and return (model, classes, target_layer, arch)."""
+def load_model(checkpoint_path=None, device=None):
+    device = device or DEVICE
+    checkpoint_path = Path(checkpoint_path) if checkpoint_path else CHECKPOINT_PATH
+
+    # Download real model if not on Cloud
     if not checkpoint_path.exists():
         checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-        url = "https://huggingface.co/vigocandra/Lung-cancer-classification-models/resolve/main/resnet50_best_model.pt"
-        urllib.request.urlretrieve(url, checkpoint_path)
+        print(f"Downloading model from {HF_URL} ...")
+        urllib.request.urlretrieve(HF_URL, checkpoint_path)
 
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
 
+    # HF file is pure state_dict -> wrap it
+    if isinstance(checkpoint, dict) and "state_dict" not in checkpoint and "model_state_dict" not in checkpoint:
+        # If keys look like weights (conv1.weight etc), it's a state_dict
+        if any("weight" in str(k) for k in list(checkpoint.keys())[:5]):
+            checkpoint = {
+                "state_dict": checkpoint,
+                "classes": CLASSES,
+                "arch": "resnet50",
+                "architecture": "resnet50",
+                "model_name": "resnet50",
+            }
+
     if isinstance(checkpoint, dict):
-        raw_classes = (
-            checkpoint.get("classes")
-            or checkpoint.get("class_names")
-            or checkpoint.get("labels")
-            or ["Benign cases", "Malignant cases", "Normal cases"]
-        )
-        classes: list[str] = list(raw_classes)
-        num_classes = len(classes)
-        arch = infer_architecture(checkpoint, checkpoint_path)
-        state_dict = (
-            checkpoint.get("model_state_dict")
-            or checkpoint.get("state_dict")
-            or checkpoint
-        )
+        classes = list(checkpoint.get("classes", checkpoint.get("class_names", CLASSES)))
+        state = checkpoint.get("state_dict", checkpoint.get("model_state_dict", checkpoint))
+        arch = infer_architecture(checkpoint)
     else:
-        classes = ["Benign cases", "Malignant cases", "Normal cases"]
-        num_classes = len(classes)
-        arch = infer_architecture({}, checkpoint_path)
-        state_dict = checkpoint
-
-    if arch == "efficientnet_b0":
-        model = models.efficientnet_b0(weights=None)
-        in_features = model.classifier[1].in_features
-        model.classifier[1] = nn.Linear(in_features, num_classes)
-        target_layer: nn.Module = model.features[-1]
-    else:
+        classes = CLASSES
+        state = checkpoint
         arch = "resnet50"
-        model = models.resnet50(weights=None)
-        model.fc = nn.Linear(model.fc.in_features, num_classes)
-        target_layer = model.layer4[-1]
 
-    if isinstance(state_dict, nn.Module):
-        model = state_dict
-    elif isinstance(state_dict, dict):
-        cleaned_state = {
-            (k[7:] if k.startswith("module.") else k): v
-            for k, v in state_dict.items()
-        }
-        model.load_state_dict(cleaned_state, strict=False)
+    model, target_layer = build_model(arch, num_classes=len(classes))
+
+    # Handle state_dict with/without "module." prefix
+    if isinstance(state, dict):
+        new_state = {}
+        for k, v in state.items():
+            nk = k.replace("module.", "")
+            new_state[nk] = v
+        state = new_state
+
+    try:
+        model.load_state_dict(state, strict=False)
+    except Exception as e:
+        print(f"load_state_dict warning: {e}")
+        model.load_state_dict(state, strict=False)
 
     model.to(device)
     model.eval()
-
     return model, classes, target_layer, arch
 
-
-def preprocess_image(image: Image.Image, img_size: int = 224) -> torch.Tensor:
-    """Convert a PIL image to a normalized batch tensor (1, 3, H, W)."""
-    rgb_image = image.convert("RGB")
-    transform = transforms.Compose([
-        transforms.Resize((img_size, img_size)),
+def preprocess_image(image: Image.Image):
+    tf = transforms.Compose([
+        transforms.Resize((224, 224)),
         transforms.ToTensor(),
-        transforms.Normalize(
-            mean=[0.485, 0.456, 0.406],
-            std=[0.229, 0.224, 0.225],
-        ),
+        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
     ])
-    return transform(rgb_image).unsqueeze(0)
+    return tf(image.convert("RGB")).unsqueeze(0).to(DEVICE)
 
+def predict(model, image: Image.Image, classes):
+    x = preprocess_image(image)
+    with torch.no_grad():
+        out = model(x)
+        probs = torch.softmax(out, dim=1)[0].cpu().numpy()
+    idx = int(np.argmax(probs))
+    return classes[idx], float(probs[idx]), probs
 
-def generate_gradcam(
-    model: nn.Module,
-    input_tensor: torch.Tensor,
-    target_layer: nn.Module,
-    class_idx: int | None = None,
-    method: str = "gradcam",
-) -> tuple[np.ndarray, np.ndarray, int]:
-    """Generate normalized CAM heatmap (H, W in [0, 1]), class probabilities, and predicted class index."""
-    activations: list[torch.Tensor] = []
-    gradients: list[torch.Tensor] = []
+class GradCAM:
+    def __init__(self, model, target_layer):
+        self.model = model
+        self.target_layer = target_layer
+        self.activations = None
+        self.gradients = None
+        self.hook_handles = []
+        self.hook_handles.append(target_layer.register_forward_hook(self._forward_hook))
+        self.hook_handles.append(target_layer.register_full_backward_hook(self._backward_hook))
 
-    def forward_hook(_module: nn.Module, _inp: tuple, output: torch.Tensor) -> None:
-        activations.append(output.detach())
+    def _forward_hook(self, module, inp, out):
+        self.activations = out.detach()
 
-    def full_backward_hook(_module: nn.Module, _grad_in: tuple, grad_out: tuple) -> None:
-        if grad_out[0] is not None:
-            gradients.append(grad_out[0].detach())
+    def _backward_hook(self, module, grad_in, grad_out):
+        self.gradients = grad_out[0].detach()
 
-    fwd_handle = target_layer.register_forward_hook(forward_hook)
-    bwd_handle = target_layer.register_full_backward_hook(full_backward_hook)
+    def __call__(self, image: Image.Image, class_idx=None):
+        self.model.zero_grad()
+        x = preprocess_image(image)
+        out = self.model(x)
+        if class_idx is None:
+            class_idx = int(torch.argmax(out, dim=1).item())
+        loss = out[0, class_idx]
+        loss.backward()
+        grads = self.gradients[0]
+        acts = self.activations[0]
+        weights = grads.mean(dim=(1, 2), keepdim=True)
+        cam = (weights * acts).sum(dim=0).cpu().numpy()
+        cam = np.maximum(cam, 0)
+        if cam.max() > 0:
+            cam = cam / cam.max()
+        cam = cv2.resize(cam, (224, 224))
+        return cam, class_idx
 
-    try:
-        model.zero_grad(set_to_none=True)
-        tensor = input_tensor.clone().detach().requires_grad_(True)
-        logits = model(tensor)
-        probs = F.softmax(logits, dim=1).detach().cpu().numpy()[0]
+    def remove(self):
+        for h in self.hook_handles:
+            h.remove()
 
-        pred_idx = int(np.argmax(probs)) if class_idx is None else int(class_idx)
-        score = logits[:, pred_idx].sum()
-        score.backward()
-
-        act = activations[-1]
-        grad = gradients[-1] if gradients else torch.zeros_like(act)
-
-        mode = method.lower().strip()
-        if mode == "gradcam++":
-            grad_2 = grad ** 2
-            grad_3 = grad ** 3
-            spatial_sum = act.sum(dim=(2, 3), keepdim=True)
-            denom = 2.0 * grad_2 + spatial_sum * grad_3 + 1e-8
-            alpha = grad_2 / denom
-            relu_grad = F.relu(grad)
-            weights = (alpha * relu_grad).sum(dim=(2, 3), keepdim=True)
-            cam = (weights * act).sum(dim=1, keepdim=False)
-        elif mode == "scorecam":
-            upsampled = F.interpolate(
-                act,
-                size=tensor.shape[2:],
-                mode="bilinear",
-                align_corners=False,
-            )
-            _, c, h, w = upsampled.shape
-            flat = upsampled.view(c, -1)
-            mins = flat.min(dim=1, keepdim=True)[0]
-            maxs = flat.max(dim=1, keepdim=True)[0]
-            norm_maps = ((flat - mins) / (maxs - mins + 1e-8)).view(1, c, h, w)
-
-            channel_scores = act.mean(dim=(2, 3)).squeeze(0)
-            top_k = min(16, c)
-            top_indices = torch.topk(channel_scores, k=top_k).indices
-
-            cam_acc = torch.zeros((1, h, w), device=tensor.device, dtype=tensor.dtype)
-            with torch.no_grad():
-                for idx in top_indices:
-                    masked_input = tensor * norm_maps[:, idx : idx + 1, :, :]
-                    out_logits = model(masked_input)
-                    score_weight = F.softmax(out_logits, dim=1)[0, pred_idx]
-                    cam_acc = cam_acc + score_weight * norm_maps[0, idx]
-            cam = cam_acc
-        else:
-            weights = grad.mean(dim=(2, 3), keepdim=True)
-            cam = (weights * act).sum(dim=1, keepdim=False)
-
-        cam_np = F.relu(cam).squeeze(0).cpu().numpy()
-        if cam_np.max() > cam_np.min():
-            cam_np = (cam_np - cam_np.min()) / (cam_np.max() - cam_np.min())
-        else:
-            cam_np = np.zeros_like(cam_np, dtype=np.float32)
-
-        return cam_np.astype(np.float32), probs.astype(np.float32), pred_idx
-    finally:
-        fwd_handle.remove()
-        bwd_handle.remove()
-
-
-def overlay_heatmap_on_image(
-    image: Image.Image,
-    heatmap: np.ndarray,
-    alpha: float = 0.45,
-) -> Image.Image:
-    """Blend a [0, 1] heatmap onto a PIL image and return the RGB overlay."""
-    rgb = np.array(image.convert("RGB"))
-    h, w, _ = rgb.shape
-    resized_map = cv2.resize(heatmap, (w, h), interpolation=cv2.INTER_CUBIC)
-    heatmap_uint8 = np.uint8(255 * np.clip(resized_map, 0.0, 1.0))
-    colored_bgr = cv2.applyColorMap(heatmap_uint8, cv2.COLORMAP_JET)
-    colored_rgb = cv2.cvtColor(colored_bgr, cv2.COLOR_BGR2RGB)
-
-    blended = np.clip(
-        (1.0 - alpha) * rgb.astype(np.float32) + alpha * colored_rgb.astype(np.float32),
-        0,
-        255,
-    ).astype(np.uint8)
-    return Image.fromarray(blended)
+def overlay_gradcam(image: Image.Image, cam):
+    img = np.array(image.convert("RGB").resize((224, 224)))
+    heatmap = cv2.applyColorMap(np.uint8(255 * cam), cv2.COLORMAP_JET)
+    heatmap = cv2.cvtColor(heatmap, cv2.COLOR_BGR2RGB)
+    overlay = np.uint8(0.6 * img + 0.4 * heatmap)
+    return Image.fromarray(overlay)
